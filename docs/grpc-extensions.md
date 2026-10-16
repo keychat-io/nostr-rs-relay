@@ -39,10 +39,43 @@ the relay MUST reject the event, and return a command result to the
 user (using `NIP-20`) indicating the event was blocked (optionally
 providing a message).
 
-In the event there is an error in the gRPC interface, event processing
-proceeds as if gRPC was disabled (fail open).  This allows gRPC
-servers to be deployed with minimal chance of causing a full relay
-outage.
+Kinds charged by an enabled `pay_to_relay_by_cashu` or `stamp` rule
+require an explicit permit, whether or not the client attaches a ticket.
+A missing admission server, connection error, timeout, unspecified or
+unknown decision rejects these events without storing or broadcasting
+them. `grpc.event_admission_timeout_ms` bounds each attempt, including
+reconnection, and defaults to 3000 milliseconds (must be positive).
+
+For free kinds, gRPC errors retain the existing fail-open behavior and
+local authorization boundaries. A successful response with any decision
+other than permit still rejects free events as before. A gas permit only
+allows relay processing to continue; it does not acknowledge a database
+write. The final WebSocket `OK` reports the relay's actual outcome.
+
+## Keychat stamp rules
+
+The optional `[stamp]` table in `config.toml` advertises a Cashu publication
+alternative and the NIP-11 `stamp` exchange extension. The existing sat
+publication remains first. The two rules are alternatives, not cumulative
+fees. The initial stamp rules are unit `stamp`, cost 1, kinds `[4, 1059]`
+and `stamps_per_sat = 1`. The mint must be an HTTP(S) URL without credentials,
+query or fragment; price and exchange ratio must be positive integers and
+kinds must be nonempty, unique nonnegative integers. Omit the entire table
+to retain the legacy configuration. A present invalid configuration stops
+startup instead of falling back to free defaults.
+
+The relay advertises rules; it does not activate client stamp wallets or
+implement Cashu wallet state. Keep stamp publication and verification
+enabled after issuance, including while the mint reverse proxy pauses new
+recharge quotes. Match gas's mint, unit, price and kinds to these rules.
+No exchange ratio is sent through gRPC.
+
+Tickets remain the third element of `["EVENT", event, cashu_token]` and
+the optional protobuf `Event.cashu` field remains number 8. The relay
+forwards the opaque ticket to gas and omits it from stored or broadcast
+event JSON. Gas owns ticket validation, settlement and payment deduplication;
+the relay continues its normal duplicate-event handling. No event database
+schema change is required for SQLite or PostgreSQL.
 
 ## Design Details
 

@@ -73,10 +73,14 @@ description = "A newly created nostr-rs-relay.\n\nCustomize this with your own i
 # functionality.
 #
 # Events can be authorized through an external service, by providing
-# the URL below.  In the event the server is not accessible, events
-# will be permitted.  The protobuf3 schema used is available in
+# the URL below. Paid Cashu/stamp kinds require an explicit permit;
+# missing configuration, connection failures and timeouts reject them.
+# Free kinds retain the existing authorization and error behavior.
+# The protobuf3 schema used is available in
 # `proto/nauthz.proto`.
 # event_admission_server = "http://[::1]:50051"
+# Maximum total time for each admission attempt, including reconnection.
+# event_admission_timeout_ms = 3000
 
 # If the event admission server denies writes
 # in any case (excluding spam filtering).
@@ -253,19 +257,24 @@ limit_scrapers = false
 #secret_key = "<nostr nsec>"
 
 # [pay_to_relay_by_cashu]
-# # Enable pay to relay
+# # Legacy sat payment option; keep the production mint whitelist.
 # enabled = true
-
-# # The cost in sats per post
 # cost_per_event = 1
+# unit = "sat"
+# mints = ["https://8333.space:3338/", "https://mint.keychat.io/"]
+# # Omitted kinds covers all kinds; an empty list covers none.
+# kinds = [4, 1059]
 
-# timeout_ms= 3000
-# database="relay.red"
-
-# mints = [
-#     "https://8333.space:3338"
-# ]
-
-# # only pay for this kinds it not empty
-# kinds = [4]
+# [stamp]
+# # Optional alternative to sat, advertised through NIP-11. Both entries
+# # are alternatives, not cumulative fees. Configure gas to match these rules.
+# enabled = true
+# mint = "https://stamp.keychat.io/"
+# unit = "stamp"
+# cost_per_event = 1
+# kinds = [4, 1059]
+# stamps_per_sat = 1
+# # Keep enabled after issuance, even while new recharge quotes are paused.
+# # Pause only the mint's new-quote route at its reverse proxy; existing
+# # stamp payments and exchange information must remain available.
 

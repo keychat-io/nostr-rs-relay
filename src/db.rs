@@ -136,8 +136,14 @@ pub async fn db_writer(
     }
     // create a client if GRPC is enabled.
     // Check with externalized event admitter service, if one is defined.
-    let mut grpc_client = if let Some(svr) = settings.grpc.event_admission_server {
-        Some(nauthz::EventAuthzService::connect(&svr).await)
+    let mut grpc_client = if let Some(svr) = &settings.grpc.event_admission_server {
+        Some(
+            nauthz::EventAuthzService::connect_with_timeout(
+                svr,
+                Duration::from_millis(settings.grpc.event_admission_timeout_ms),
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -194,6 +200,7 @@ pub async fn db_writer(
 
         // event contains cashu
         let is_cashu = settings.pay_to_relay_by_cashu.enabled && event.cashu.is_some();
+        let requires_payment = settings.requires_cashu_payment(event.kind);
         let by_grpc = grpc_client.is_some() && settings.grpc.restricts_write;
 
         let in_whitelist = whitelist.as_ref().map(|l| l.contains(&event.pubkey));
@@ -203,7 +210,7 @@ pub async fn db_writer(
         // When pay to relay is enabled the whitelist is not a list of who can post
         // It is a list of who can post for free
         let mut user_balance: Option<u64> = None;
-        if is_cashu || by_grpc {
+        if requires_payment || is_cashu || by_grpc {
             // not try to get balance
         } else if pay_to_relay_enabled && in_whitelist != Some(true) {
             // If the user is on whitelist there is no need to check if the user is admitted or has balance to post
@@ -386,10 +393,24 @@ pub async fn db_writer(
                         continue;
                     }
                 }
-                Err(e) => {
-                    warn!("GRPC server error: {:?}", e);
+                Err(_) => {
+                    warn!("GRPC admission service unavailable or timed out");
+                    if requires_payment {
+                        notice_tx
+                            .try_send(Notice::error(event.id, "payment verification unavailable"))
+                            .ok();
+                        continue;
+                    }
                 }
             }
+        } else if requires_payment {
+            notice_tx
+                .try_send(Notice::error(
+                    event.id,
+                    "payment verification is not configured",
+                ))
+                .ok();
+            continue;
         }
 
         // TODO: cache recent list of authors to remove a DB call.

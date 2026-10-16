@@ -1474,3 +1474,7 @@ pub struct NostrMetrics {
     pub cmd_close: IntCounter,       // count of CLOSE commands received
     pub cmd_auth: IntCounter,        // count of AUTH commands received
 }
+
+#[cfg(test)]
+#[path = "stamp_tests.rs"]
+mod stamp_tests;

@@ -34,6 +34,8 @@ pub struct Database {
 pub struct Grpc {
     pub event_admission_server: Option<String>,
     pub restricts_write: bool,
+    #[serde(deserialize_with = "strict_u64")]
+    pub event_admission_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,9 +109,51 @@ pub struct PayToRelay {
 pub struct PayToRelayByCashu {
     pub enabled: bool,
     pub cost_per_event: u64, // Cost author to pay per event
+    #[serde(default)]
     pub mints: Vec<url::Url>,
     pub kinds: Option<Vec<u64>>,
     pub unit: String,
+}
+
+/// Optional Keychat stamp publication and exchange rules. This advertises
+/// payment support; pausing new mint quotes must not disable these rules.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stamp {
+    pub enabled: bool,
+    pub mint: url::Url,
+    pub unit: String,
+    #[serde(deserialize_with = "strict_u64")]
+    pub cost_per_event: u64,
+    #[serde(deserialize_with = "strict_kinds")]
+    pub kinds: Vec<u64>,
+    #[serde(deserialize_with = "strict_u64")]
+    pub stamps_per_sat: u64,
+}
+
+// config 0.12 otherwise coerces floats and strings to integers. Payment rules
+// must reject these inputs instead of silently truncating or converting them.
+fn strict_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    struct Integer;
+    impl<'de> serde::de::Visitor<'de> for Integer {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a nonnegative integer")
+        }
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u64, E> {
+            Ok(value)
+        }
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<u64, E> {
+            u64::try_from(value).map_err(|_| E::custom("expected a nonnegative integer"))
+        }
+    }
+    deserializer.deserialize_any(Integer)
+}
+
+fn strict_kinds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Kind(#[serde(deserialize_with = "strict_u64")] u64);
+    Vec::<Kind>::deserialize(deserializer)
+        .map(|kinds| kinds.into_iter().map(|kind| kind.0).collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +243,7 @@ pub struct Settings {
     pub authorization: Authorization,
     pub pay_to_relay: PayToRelay,
     pub pay_to_relay_by_cashu: PayToRelayByCashu,
+    pub stamp: Option<Stamp>,
     pub verified_users: VerifiedUsers,
     pub retention: Retention,
     pub options: Options,
@@ -208,22 +253,63 @@ pub struct Settings {
 impl Settings {
     pub fn new(config_file_name: &Option<String>) -> Result<Self, ConfigError> {
         let default_settings = Self::default();
-        // attempt to construct settings with file
-        let from_file = Self::new_from_default(&default_settings, config_file_name);
-        match from_file {
-            Err(e) => {
-                // pass up the parse error if the config file was specified,
-                // otherwise use the default config (with a warning).
-                if config_file_name.is_some() {
-                    Err(e)
-                } else {
-                    eprintln!("Error reading config file ({:?})", e);
-                    eprintln!("WARNING: Default configuration settings will be used");
-                    Ok(default_settings)
-                }
-            }
-            ok => ok,
+        // A missing default file is optional. A present but invalid file must
+        // never silently turn a configured paid relay into a free relay.
+        Self::new_from_default(&default_settings, config_file_name)
+    }
+
+    /// Whether this kind requires an explicit gas permit, with or without a
+    /// ticket. The sat and stamp rules are alternative payment methods.
+    pub fn requires_cashu_payment(&self, kind: u64) -> bool {
+        let cashu = &self.pay_to_relay_by_cashu;
+        (cashu.enabled
+            && cashu.cost_per_event > 0
+            && cashu
+                .kinds
+                .as_ref()
+                .map_or(true, |kinds| kinds.contains(&kind)))
+            || self
+                .stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.enabled && stamp.kinds.contains(&kind))
+    }
+
+    fn validate_payment_rules(&self) -> Result<(), ConfigError> {
+        if self.grpc.event_admission_timeout_ms == 0 {
+            return Err(ConfigError::Message(
+                "grpc.event_admission_timeout_ms must be positive".into(),
+            ));
         }
+        if let Some(stamp) = &self.stamp {
+            if !matches!(stamp.mint.scheme(), "http" | "https")
+                || stamp.mint.host_str().is_none()
+                || !stamp.mint.username().is_empty()
+                || stamp.mint.password().is_some()
+                || stamp.mint.query().is_some()
+                || stamp.mint.fragment().is_some()
+            {
+                return Err(ConfigError::Message(
+                    "stamp.mint must be an HTTP(S) URL without credentials, query or fragment"
+                        .into(),
+                ));
+            }
+            if stamp.unit != "stamp"
+                || stamp.cost_per_event == 0
+                || stamp.stamps_per_sat == 0
+                || stamp.kinds.is_empty()
+                || stamp
+                    .kinds
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != stamp.kinds.len()
+            {
+                return Err(ConfigError::Message(
+                    "stamp requires unit=stamp, positive cost_per_event/stamps_per_sat and nonempty unique kinds".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn new_from_default(
@@ -240,9 +326,10 @@ impl Settings {
             // use defaults
             .add_source(Config::try_from(default)?)
             // override with file contents
-            .add_source(File::with_name(config))
+            .add_source(File::with_name(config).required(config_file_name.is_some()))
             .build()?;
         let mut settings: Settings = config.try_deserialize()?;
+        settings.validate_payment_rules()?;
         // ensure connection pool size is logical
         assert!(
             settings.database.min_conn <= settings.database.max_conn,
@@ -312,6 +399,7 @@ impl Default for Settings {
             grpc: Grpc {
                 event_admission_server: None,
                 restricts_write: false,
+                event_admission_timeout_ms: 3000,
             },
             network: Network {
                 port: 8080,
@@ -358,6 +446,7 @@ impl Default for Settings {
                 kinds: None,
                 unit: "sat".to_string(),
             },
+            stamp: None,
             verified_users: VerifiedUsers {
                 mode: VerifiedUsersMode::Disabled,
                 domain_whitelist: None,
@@ -382,5 +471,98 @@ impl Default for Settings {
                 file_prefix: None,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAMP: &str = r#"
+[stamp]
+enabled = true
+mint = "https://stamp.keychat.io/"
+unit = "stamp"
+cost_per_event = 1
+kinds = [4, 1059]
+stamps_per_sat = 1
+"#;
+
+    fn load(text: &str) -> Result<Settings, ConfigError> {
+        let path = std::env::temp_dir().join(format!("relay-stamp-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, text).unwrap();
+        let result = Settings::new(&Some(path.to_string_lossy().into_owned()));
+        std::fs::remove_file(path).unwrap();
+        result
+    }
+
+    #[test]
+    fn optional_stamp_and_legacy_config() {
+        assert!(load("").unwrap().stamp.is_none());
+        let settings = load(STAMP).unwrap();
+        assert!(settings.requires_cashu_payment(4));
+        assert!(settings.requires_cashu_payment(1059));
+        assert!(!settings.requires_cashu_payment(1));
+        assert_eq!(settings.grpc.event_admission_timeout_ms, 3000);
+        assert!(load(&STAMP.replace("stamps_per_sat = 1", "stamps_per_sat = 10")).is_ok());
+        assert!(!load(&STAMP.replace("enabled = true", "enabled = false"))
+            .unwrap()
+            .requires_cashu_payment(4));
+        let mut legacy = Settings::default();
+        legacy.pay_to_relay_by_cashu.enabled = true;
+        legacy.pay_to_relay_by_cashu.cost_per_event = 1;
+        assert!(legacy.requires_cashu_payment(1));
+        legacy.pay_to_relay_by_cashu.kinds = Some(vec![]);
+        assert!(!legacy.requires_cashu_payment(1));
+        legacy.pay_to_relay_by_cashu.kinds = Some(vec![4, 1059]);
+        assert!(legacy.requires_cashu_payment(1059));
+        assert!(!legacy.requires_cashu_payment(1));
+    }
+
+    #[test]
+    fn reject_invalid_stamp_configuration() {
+        for (from, to) in [
+            ("https://stamp.keychat.io/", "file:///tmp/mint"),
+            ("https://stamp.keychat.io/", "not-a-url"),
+            (
+                "https://stamp.keychat.io/",
+                "https://user:pass@stamp.keychat.io/",
+            ),
+            (
+                "https://stamp.keychat.io/",
+                "https://stamp.keychat.io/?key=x",
+            ),
+            (
+                "https://stamp.keychat.io/",
+                "https://stamp.keychat.io/#fragment",
+            ),
+            ("unit = \"stamp\"", "unit = \"sat\""),
+            ("cost_per_event = 1", "cost_per_event = 0"),
+            ("stamps_per_sat = 1", "stamps_per_sat = 0"),
+            ("stamps_per_sat = 1", "stamps_per_sat = -1"),
+            ("stamps_per_sat = 1", "stamps_per_sat = 1.5"),
+            ("stamps_per_sat = 1", "stamps_per_sat = \"1\""),
+            ("cost_per_event = 1", "cost_per_event = 1.5"),
+            ("kinds = [4, 1059]", "kinds = []"),
+            ("kinds = [4, 1059]", "kinds = [4, 4]"),
+            ("kinds = [4, 1059]", "kinds = [-1]"),
+            ("kinds = [4, 1059]", "kinds = [4.5]"),
+        ] {
+            assert!(
+                load(&STAMP.replace(from, to)).is_err(),
+                "accepted invalid {from}"
+            );
+        }
+        assert!(load("[grpc]\nevent_admission_timeout_ms = 0").is_err());
+        assert!(load("[stamp]\nenabled = true").is_err());
+        assert!(Settings::new(&Some("/nonexistent/relay-stamp.toml".into())).is_err());
+    }
+
+    #[test]
+    fn invalid_optional_file_does_not_fall_back_to_free_defaults() {
+        let mut bad = Settings::default();
+        bad.grpc.event_admission_timeout_ms = 0;
+        // Exercise the optional/default-file branch without changing process cwd.
+        assert!(Settings::new_from_default(&bad, &None).is_err());
     }
 }

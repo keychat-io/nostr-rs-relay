@@ -3,6 +3,7 @@ use crate::{event::Event, nip05::Nip05Name};
 use nauthz_grpc::authorization_client::AuthorizationClient;
 use nauthz_grpc::event::TagEntry;
 use nauthz_grpc::{Decision, Event as GrpcEvent, EventReply, EventRequest};
+use std::time::Duration;
 use tracing::{info, warn};
 
 pub mod nauthz_grpc {
@@ -28,6 +29,7 @@ impl AuthzDecision for EventReply {
 pub struct EventAuthzService {
     server_addr: String,
     conn: Option<AuthorizationClient<tonic::transport::Channel>>,
+    timeout: Duration,
 }
 
 // conversion of Nip05Names into GRPC type
@@ -49,9 +51,14 @@ fn tags_to_protobuf(tags: &[Vec<String>]) -> Vec<TagEntry> {
 
 impl EventAuthzService {
     pub async fn connect(server_addr: &str) -> EventAuthzService {
+        Self::connect_with_timeout(server_addr, Duration::from_secs(3)).await
+    }
+
+    pub async fn connect_with_timeout(server_addr: &str, timeout: Duration) -> EventAuthzService {
         let mut eas = EventAuthzService {
             server_addr: server_addr.to_string(),
             conn: None,
+            timeout,
         };
         eas.ready_connection().await;
         eas
@@ -59,17 +66,50 @@ impl EventAuthzService {
 
     pub async fn ready_connection(&mut self) {
         if self.conn.is_none() {
-            let client = AuthorizationClient::connect(self.server_addr.to_string()).await;
-            if let Err(ref msg) = client {
-                warn!("could not connect to nostr authz GRPC server: {:?}", msg);
+            let client = tokio::time::timeout(
+                self.timeout,
+                AuthorizationClient::connect(self.server_addr.to_string()),
+            )
+            .await;
+            if !matches!(&client, Ok(Ok(_))) {
+                warn!("could not connect to nostr authz GRPC server");
             } else {
                 info!("connected to nostr authorization GRPC server");
             }
-            self.conn = client.ok();
+            self.conn = client.ok().and_then(|res| res.ok());
         }
     }
 
     pub async fn admit_event(
+        &mut self,
+        event: &Event,
+        ip: &str,
+        origin: Option<String>,
+        user_agent: Option<String>,
+        nip05: Option<Nip05Name>,
+        auth_pubkey: Option<Vec<u8>>,
+    ) -> Result<Box<dyn AuthzDecision>> {
+        // Bound the entire attempt, including reconnection, so the writer
+        // cannot stall indefinitely and paid events never fail open.
+        let result = tokio::time::timeout(
+            self.timeout,
+            self.admit_event_inner(event, ip, origin, user_agent, nip05, auth_pubkey),
+        )
+        .await;
+        match result {
+            Ok(Ok(decision)) => Ok(decision),
+            Ok(Err(err)) => {
+                self.conn = None;
+                Err(err)
+            }
+            Err(_) => {
+                self.conn = None;
+                Err(Error::AuthzError)
+            }
+        }
+    }
+
+    async fn admit_event_inner(
         &mut self,
         event: &Event,
         ip: &str,

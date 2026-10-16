@@ -77,6 +77,15 @@ pub struct RelayInfo {
     pub payment_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fees: Option<Fees>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<StampInfo>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StampInfo {
+    pub mint: String,
+    pub unit: String,
+    pub stamps_per_sat: u64,
 }
 
 /// Convert an Info configuration into public Relay Info
@@ -92,12 +101,15 @@ impl From<Settings> for RelayInfo {
         let i = c.info;
         let p = c.pay_to_relay;
         let pc = c.pay_to_relay_by_cashu;
+        let stamp = c.stamp.filter(|s| s.enabled);
+        let stamp_enabled = stamp.is_some();
 
         let limitations = Limitation {
-            payment_required: Some(p.enabled || pc.enabled),
+            payment_required: Some(p.enabled || pc.enabled || stamp_enabled),
             restricted_writes: Some(
                 p.enabled
                     || pc.enabled
+                    || stamp_enabled
                     || c.verified_users.is_enabled()
                     || c.authorization.pubkey_whitelist.is_some()
                     || c.grpc.restricts_write,
@@ -105,7 +117,7 @@ impl From<Settings> for RelayInfo {
         };
 
         let (mut payment_url, mut fees) = (None, None);
-        if p.enabled || pc.enabled {
+        if p.enabled || pc.enabled || stamp_enabled {
             let admission_fee = if p.enabled && p.admission_cost > 0 {
                 Some(vec![Fee {
                     amount: p.admission_cost * 1000,
@@ -138,6 +150,15 @@ impl From<Settings> for RelayInfo {
                 })
             }
 
+            if let Some(s) = &stamp {
+                post_fee.push(Fee {
+                    amount: s.cost_per_event,
+                    unit: s.unit.clone(),
+                    method: Some(PaymentMethod::cashu(vec![s.mint.to_string()])),
+                    kinds: Some(s.kinds.clone()),
+                });
+            }
+
             fees = Some(Fees {
                 admission: admission_fee,
                 publication: if post_fee.is_empty() {
@@ -168,6 +189,11 @@ impl From<Settings> for RelayInfo {
             payment_url,
             fees,
             icon: i.relay_icon,
+            stamp: stamp.map(|s| StampInfo {
+                mint: s.mint.to_string(),
+                unit: s.unit,
+                stamps_per_sat: s.stamps_per_sat,
+            }),
         }
     }
 }
