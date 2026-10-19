@@ -273,7 +273,7 @@ limit_scrapers = false
 # unit = "stamp"
 # cost_per_event = 1
 # kinds = [4, 1059]
-# stamps_per_sat = 1
+# stamps_per_sat = 10
 # # Keep enabled after issuance, even while new recharge quotes are paused.
 # # Pause only the mint's new-quote route at its reverse proxy; existing
 # # stamp payments and exchange information must remain available.

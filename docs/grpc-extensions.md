@@ -58,7 +58,7 @@ The optional `[stamp]` table in `config.toml` advertises a Cashu publication
 alternative and the NIP-11 `stamp` exchange extension. The existing sat
 publication remains first. The two rules are alternatives, not cumulative
 fees. The initial stamp rules are unit `stamp`, cost 1, kinds `[4, 1059]`
-and `stamps_per_sat = 1`. The mint must be an HTTP(S) URL without credentials,
+and `stamps_per_sat = 10` (1 sat buys 10 stamp). The mint must be an HTTP(S) URL without credentials,
 query or fragment; price and exchange ratio must be positive integers and
 kinds must be nonempty, unique nonnegative integers. Omit the entire table
 to retain the legacy configuration. A present invalid configuration stops
