@@ -31,6 +31,8 @@ use tracing::{debug, info, trace, warn};
 use crate::repo::{now_jitter, NostrRepo};
 use nostr::key::Keys;
 
+mod catchup;
+
 pub type SqlitePool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 pub type PooledConnection = r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>;
 pub const DB_FILE: &str = "nostr.db";
@@ -51,6 +53,8 @@ pub struct SqliteRepo {
     write_in_progress: Arc<Mutex<u64>>,
     /// Semaphore for readers to acquire blocking threads
     reader_threads_ready: Arc<Semaphore>,
+    /// Leave a reader available for WebSocket subscriptions.
+    catchup_readers: Arc<Semaphore>,
 }
 
 impl SqliteRepo {
@@ -99,6 +103,7 @@ impl SqliteRepo {
             checkpoint_in_progress,
             write_in_progress,
             reader_threads_ready,
+            catchup_readers: Arc::new(Semaphore::new(max_conn.saturating_sub(1))),
         }
     }
 
@@ -312,6 +317,56 @@ impl NostrRepo for SqliteRepo {
             .write_events
             .observe(start.elapsed().as_secs_f64());
         event_count
+    }
+
+    async fn query_catchup_group(
+        &self,
+        addresses: Vec<String>,
+        since: u64,
+        limit: usize,
+        deadline: Instant,
+        events: tokio::sync::mpsc::Sender<Option<String>>,
+    ) -> Result<()> {
+        let queued = Instant::now();
+        let catchup_permit = tokio::select! {
+            _ = events.closed() => return Ok(()),
+            permit = self.catchup_readers.clone().acquire_owned() => {
+                permit.map_err(|_| crate::error::Error::ChannelClosed)?
+            }
+        };
+        let permit = tokio::select! {
+            _ = events.closed() => return Ok(()),
+            permit = self.reader_threads_ready.clone().acquire_owned() => {
+                permit.map_err(|_| crate::error::Error::ChannelClosed)?
+            }
+        };
+        let acquired = Instant::now();
+        let span = tracing::Span::current();
+        let repo = self.clone();
+        task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let _permit = permit;
+                let _catchup_permit = catchup_permit;
+                {
+                    let _checkpoint = repo.checkpoint_in_progress.blocking_lock();
+                }
+                if events.is_closed() {
+                    return Ok(());
+                }
+                let mut conn = repo
+                    .read_pool
+                    .get_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                tracing::debug!(
+                    target: "nostr_rs_relay::catchup",
+                    stage = "sqlite_reader",
+                    permit_wait_us = acquired.duration_since(queued).as_micros() as u64,
+                    reader_ready_us = queued.elapsed().as_micros() as u64,
+                    "catch-up reader ready"
+                );
+                catchup::read_group(&mut conn, &addresses, since, limit, deadline, &events)
+            })
+        })
+        .await?
     }
 
     /// Perform a database query using a subscription.

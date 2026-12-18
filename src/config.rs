@@ -246,6 +246,8 @@ pub struct Logging {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct Settings {
+    #[serde(default)]
+    pub catchup: Catchup,
     pub info: Info,
     pub diagnostics: Diagnostics,
     pub database: Database,
@@ -260,6 +262,12 @@ pub struct Settings {
     pub retention: Retention,
     pub options: Options,
     pub logging: Logging,
+}
+
+/// Enables the isolated SQLite catch-up experiment on loopback.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Catchup {
+    pub enabled: bool,
 }
 
 impl Settings {
@@ -388,6 +396,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            catchup: Catchup::default(),
             info: Info {
                 relay_url: None,
                 name: Some("Unnamed nostr-rs-relay".to_owned()),

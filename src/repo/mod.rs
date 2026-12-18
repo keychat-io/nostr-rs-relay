@@ -14,6 +14,9 @@ pub mod postgres_migration;
 pub mod sqlite;
 pub mod sqlite_migration;
 
+pub(crate) const CATCHUP_GROUP_SIZE: usize = 64;
+pub(crate) const CATCHUP_EVENT_LIMIT: usize = 128;
+
 #[async_trait]
 pub trait NostrRepo: Send + Sync {
     /// Start the repository (any initialization or maintenance tasks can be kicked off here)
@@ -24,6 +27,20 @@ pub trait NostrRepo: Send + Sync {
 
     /// Persist event to database
     async fn write_event(&self, e: &Event) -> Result<u64>;
+
+    /// Stream one ordered catch-up address group. A null item marks an oversized event.
+    async fn query_catchup_group(
+        &self,
+        _addresses: Vec<String>,
+        _since: u64,
+        _limit: usize,
+        _deadline: std::time::Instant,
+        _events: tokio::sync::mpsc::Sender<Option<String>>,
+    ) -> Result<()> {
+        Err(crate::error::Error::CustomError(
+            "catch-up requires SQLite".into(),
+        ))
+    }
 
     /// Perform a database query using a subscription.
     ///

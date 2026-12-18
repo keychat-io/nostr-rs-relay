@@ -19,11 +19,14 @@ pub struct Relay {
 }
 
 pub fn start_relay() -> Result<Relay> {
-    // setup tracing
+    let mut settings = config::Settings::default();
+    settings.database.in_memory = true;
+    start_relay_with(settings)
+}
+
+pub fn start_relay_with(mut settings: config::Settings) -> Result<Relay> {
     let _trace_sub = tracing_subscriber::fmt::try_init();
     info!("Starting a new relay");
-    // replace default settings
-    let mut settings = config::Settings::default();
     // identify open port
     info!("Checking for address...");
     let port = get_available_port().unwrap();
@@ -31,10 +34,6 @@ pub fn start_relay() -> Result<Relay> {
     // bind to local interface only
     settings.network.address = "127.0.0.1".to_owned();
     settings.network.port = port;
-    // create an in-memory DB with multiple readers
-    settings.database.in_memory = true;
-    settings.database.min_conn = 4;
-    settings.database.max_conn = 8;
     let (shutdown_tx, shutdown_rx): (MpscSender<()>, MpscReceiver<()>) = syncmpsc::channel();
     let handle = thread::spawn(move || {
         // server will block the thread it is run on.
