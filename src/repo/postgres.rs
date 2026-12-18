@@ -1,23 +1,24 @@
 use crate::db::QueryResult;
+use crate::error;
 use crate::error::Result;
 use crate::event::{single_char_tagname, Event};
 use crate::nip05::{Nip05Name, VerificationRecord};
 use crate::payment::{InvoiceInfo, InvoiceStatus};
+use crate::repo::postgres_migration::run_migrations;
 use crate::repo::{now_jitter, NostrRepo};
-use crate::subscription::{ReqFilter, Subscription};
+use crate::server::NostrMetrics;
+use crate::subscription::{ReqFilter, Subscription, TagOperand};
+use crate::utils::{self, is_hex, is_lower_hex};
 use async_std::stream::StreamExt;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
+use itertools::Itertools;
+use nostr::key::Keys;
 use sqlx::postgres::PgRow;
 use sqlx::Error::RowNotFound;
 use sqlx::{Error, Execute, FromRow, Postgres, QueryBuilder, Row};
+use std::ops::Deref;
 use std::time::{Duration, Instant};
-
-use crate::error;
-use crate::repo::postgres_migration::run_migrations;
-use crate::server::NostrMetrics;
-use crate::utils::{self, is_hex, is_lower_hex};
-use nostr::key::Keys;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot::Receiver;
 use tracing::{debug, error, info, trace, warn};
@@ -70,7 +71,7 @@ async fn delete_expired(conn: PostgresPool) -> Result<u64> {
     let mut tx = conn.begin().await?;
     let update_count = sqlx::query("DELETE FROM \"event\" WHERE expires_at <= $1;")
         .bind(Utc.timestamp_opt(utils::unix_time() as i64, 0).unwrap())
-        .execute(&mut tx)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     tx.commit().await?;
@@ -109,7 +110,7 @@ impl NostrRepo for PostgresRepo {
                 .bind(&pubkey_blob)
                 .bind(e.kind as i64)
                 .bind(Utc.timestamp_opt(e.created_at as i64, 0).unwrap())
-                .fetch_optional(&mut tx)
+                .fetch_optional(&mut *tx)
                 .await?;
             if repl_count.is_some() {
                 return Ok(0);
@@ -123,7 +124,7 @@ impl NostrRepo for PostgresRepo {
                     .bind(e.kind as i64)
                     .bind(hex::decode(d_tag).ok())
                     .bind(Utc.timestamp_opt(e.created_at as i64, 0).unwrap())
-                    .fetch_one(&mut tx)
+                    .fetch_one(&mut *tx)
                     .await?
             } else {
                 sqlx::query_scalar(
@@ -132,7 +133,7 @@ impl NostrRepo for PostgresRepo {
                     .bind(e.kind as i64)
                     .bind(d_tag.as_bytes())
                     .bind(Utc.timestamp_opt(e.created_at as i64, 0).unwrap())
-                    .fetch_one(&mut tx)
+                    .fetch_one(&mut *tx)
                     .await?
             };
             // if any rows were returned, then some newer event with
@@ -159,7 +160,7 @@ ON CONFLICT (id) DO NOTHING"#,
         .bind(e.kind as i64)
         .bind(event_str.into_bytes())
         .bind(delegator_blob)
-        .execute(&mut tx)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
 
@@ -177,28 +178,25 @@ ON CONFLICT (id) DO NOTHING"#,
                 let tag_val = &tag[1];
                 // only single-char tags are searchable
                 let tag_char_opt = single_char_tagname(tag_name);
-                match &tag_char_opt {
-                    Some(_) => {
-                        // if tag value is lowercase hex;
-                        if is_lower_hex(tag_val) && (tag_val.len() % 2 == 0) {
-                            sqlx::query("INSERT INTO tag (event_id, \"name\", value, value_hex) VALUES($1, $2, NULL, $3) \
-                    ON CONFLICT (event_id, \"name\", value, value_hex) DO NOTHING")
+                if tag_char_opt.is_some() {
+                    // if tag value is lowercase hex;
+                    if is_lower_hex(tag_val) && (tag_val.len() % 2 == 0) {
+                        sqlx::query("INSERT INTO tag (event_id, \"name\", value, value_hex) VALUES($1, $2, NULL, $3) \
+                                     ON CONFLICT (event_id, \"name\", value, value_hex) DO NOTHING")
                                 .bind(&id_blob)
-                                .bind(tag_name)
-                                .bind(hex::decode(tag_val).ok())
-                                .execute(&mut tx)
-                                .await?;
-                        } else {
-                            sqlx::query("INSERT INTO tag (event_id, \"name\", value, value_hex) VALUES($1, $2, $3, NULL) \
-                    ON CONFLICT (event_id, \"name\", value, value_hex) DO NOTHING")
+                            .bind(tag_name)
+                            .bind(hex::decode(tag_val).ok())
+                            .execute(&mut *tx)
+                            .await?;
+                    } else {
+                        sqlx::query("INSERT INTO tag (event_id, \"name\", value, value_hex) VALUES($1, $2, $3, NULL) \
+                                     ON CONFLICT (event_id, \"name\", value, value_hex) DO NOTHING")
                                 .bind(&id_blob)
-                                .bind(tag_name)
-                                .bind(tag_val.as_bytes())
-                                .execute(&mut tx)
-                                .await?;
-                        }
+                            .bind(tag_name)
+                            .bind(tag_val.as_bytes())
+                            .execute(&mut *tx)
+                            .await?;
                     }
-                    None => {}
                 }
             }
         }
@@ -206,7 +204,7 @@ ON CONFLICT (id) DO NOTHING"#,
             let update_count = sqlx::query("DELETE FROM \"event\" WHERE kind=$1 and pub_key = $2 and id not in (select id from \"event\" where kind=$1 and pub_key=$2 order by created_at desc limit 1);")
                 .bind(e.kind as i64)
                 .bind(hex::decode(&e.pubkey).ok())
-                .execute(&mut tx)
+                .execute(&mut *tx)
                 .await?.rows_affected();
             if update_count > 0 {
                 info!(
@@ -225,14 +223,14 @@ ON CONFLICT (id) DO NOTHING"#,
                     .bind(e.kind as i64)
                     .bind(hex::decode(&e.pubkey).ok())
                     .bind(hex::decode(d_tag).ok())
-                    .execute(&mut tx)
+                    .execute(&mut *tx)
                     .await?.rows_affected()
             } else {
                 sqlx::query("DELETE FROM event WHERE kind=$1 AND pub_key=$2 AND id IN (SELECT e.id FROM event e LEFT JOIN tag t ON e.id=t.event_id WHERE e.kind=$1 AND e.pub_key=$2 AND t.name='d' AND t.value=$3 ORDER BY created_at DESC OFFSET 1);")
                     .bind(e.kind as i64)
                     .bind(hex::decode(&e.pubkey).ok())
                     .bind(d_tag.as_bytes())
-                    .execute(&mut tx)
+                    .execute(&mut *tx)
                     .await?.rows_affected()
             };
             if update_count > 0 {
@@ -265,7 +263,7 @@ ON CONFLICT (id) DO NOTHING"#,
             }
             sep.push_unseparated(")");
 
-            let update_count = builder.build().execute(&mut tx).await?.rows_affected();
+            let update_count = builder.build().execute(&mut *tx).await?.rows_affected();
             info!(
                 "hid {} deleted events for author {:?}",
                 update_count,
@@ -281,7 +279,7 @@ ON CONFLICT (id) DO NOTHING"#,
             )
             .bind(&pubkey_blob)
             .bind(&id_blob)
-            .fetch_optional(&mut tx)
+            .fetch_optional(&mut *tx)
             .await?;
 
             // check if a the query returned a result, meaning we should
@@ -295,7 +293,7 @@ ON CONFLICT (id) DO NOTHING"#,
                 );
                 sqlx::query("UPDATE \"event\" SET hidden = 1::bit(1) WHERE id = $1")
                     .bind(&id_blob)
-                    .execute(&mut tx)
+                    .execute(&mut *tx)
                     .await?;
                 // event was deleted, so let caller know nothing new
                 // arrived, preventing this from being sent to active
@@ -457,13 +455,13 @@ ON CONFLICT (id) DO NOTHING"#,
 
         sqlx::query("DELETE FROM user_verification WHERE \"name\" = $1")
             .bind(name)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await?;
 
         sqlx::query("INSERT INTO user_verification (event_id, \"name\", verified_at) VALUES ($1, $2, now())")
             .bind(hex::decode(event_id).ok())
             .bind(name)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await?;
 
         tx.commit().await?;
@@ -553,7 +551,7 @@ ON CONFLICT (id) DO NOTHING"#,
 
         let result = sqlx::query("INSERT INTO account (pubkey, balance) VALUES ($1, 0);")
             .bind(pub_key)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await;
 
         let success = match result {
@@ -640,7 +638,7 @@ ON CONFLICT (id) DO NOTHING"#,
             .bind(invoice_info.status)
             .bind(invoice_info.memo)
             .bind(invoice_info.bolt11)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await.unwrap();
 
         debug!("Invoice added");
@@ -715,16 +713,87 @@ LIMIT 1;
 }
 
 /// Create a dynamic SQL query and params from a subscription filter.
-fn query_from_filter(f: &ReqFilter) -> Option<QueryBuilder<Postgres>> {
+fn query_from_filter(f: &'_ ReqFilter) -> Option<QueryBuilder<'_, Postgres>> {
     // if the filter is malformed, don't return anything.
     if f.force_no_match {
         return None;
     }
 
-    let mut query = QueryBuilder::new("SELECT e.\"content\", e.created_at FROM \"event\" e WHERE ");
+    let mut query = QueryBuilder::new("SELECT e.\"content\", e.created_at FROM \"event\" e");
 
     // This tracks whether we need to push a prefix AND before adding another clause
     let mut push_and = false;
+
+    // Query for tags
+    if let Some(map) = &f.tags {
+        if !map.is_empty() {
+            let mut tag_ctr = 1;
+            for (key, val) in map.iter().sorted_by(|(k1, _), (k2, _)| k1.cmp(k2)) {
+                if val.is_empty() {
+                    return None;
+                }
+                let has_plain_values = val.deref().into_iter().any(|v| !is_lower_hex(&v));
+                let has_hex_values = val.deref().into_iter().any(|v| is_lower_hex(&v));
+
+                if let TagOperand::Or(v_or) = val {
+                    query
+                        .push(format!(
+                            " JOIN tag t{0} on e.id = t{0}.event_id AND t{0}.\"name\" = ",
+                            tag_ctr
+                        ))
+                        .push_bind(key.to_string())
+                        .push(" AND (");
+
+                    if has_plain_values {
+                        query.push(format!("t{0}.\"value\" in (", tag_ctr));
+                        let mut tag_query = query.separated(", ");
+                        for v in v_or.iter().filter(|v| !is_lower_hex(v)) {
+                            tag_query.push_bind(v.as_bytes());
+                        }
+                    }
+                    if has_plain_values && has_hex_values {
+                        query.push(") OR ");
+                    }
+                    if has_hex_values {
+                        query.push(format!("t{0}.\"value_hex\" in (", tag_ctr));
+                        let mut tag_query = query.separated(", ");
+                        for v in v_or.iter().filter(|v| v.len() % 2 == 0 && is_lower_hex(v)) {
+                            tag_query.push_bind(hex::decode(v).ok());
+                        }
+                    }
+
+                    tag_ctr += 1;
+                    query.push("))");
+                } else if let TagOperand::And(v_and) = val {
+                    let mut sorted_values: Vec<_> = v_and.iter().collect();
+                    sorted_values.sort();
+                    for vx in sorted_values {
+                        query
+                            .push(format!(
+                                " JOIN \"tag\" t{0} on e.id = t{0}.event_id AND t{0}.\"name\" = ",
+                                tag_ctr
+                            ))
+                            .push_bind(key.to_string())
+                            .push(" AND ");
+
+                        if !is_lower_hex(vx) {
+                            query
+                                .push(format!("t{0}.\"value\" = ", tag_ctr))
+                                .push_bind(vx.as_bytes());
+                        } else {
+                            query
+                                .push(format!("t{0}.\"value_hex\" = ", tag_ctr))
+                                .push_bind(hex::decode(vx).ok());
+                        }
+
+                        tag_ctr += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    query.push(" WHERE ");
     // Query for "authors", allowing prefix matches
     if let Some(auth_vec) = &f.authors {
         // filter out non-hex values
@@ -786,57 +855,6 @@ fn query_from_filter(f: &ReqFilter) -> Option<QueryBuilder<Postgres>> {
             sep.push_bind(hex::decode(id).ok());
         }
         query.push("))");
-    }
-
-    // Query for tags
-    if let Some(map) = &f.tags {
-        if !map.is_empty() {
-            if push_and {
-                query.push(" AND ");
-            }
-            push_and = true;
-
-            let mut push_or = false;
-            query.push("e.id IN (SELECT ee.id FROM \"event\" ee LEFT JOIN tag t on ee.id = t.event_id WHERE ee.hidden != 1::bit(1) and ");
-            for (key, val) in map.iter() {
-                if val.is_empty() {
-                    return None;
-                }
-                if push_or {
-                    query.push(" OR ");
-                }
-                query
-                    .push("(t.\"name\" = ")
-                    .push_bind(key.to_string())
-                    .push(" AND (");
-
-                let has_plain_values = val.iter().any(|v| (v.len() % 2 != 0 || !is_lower_hex(v)));
-                let has_hex_values = val.iter().any(|v| v.len() % 2 == 0 && is_lower_hex(v));
-                if has_plain_values {
-                    query.push("value in (");
-                    // plain value match first
-                    let mut tag_query = query.separated(", ");
-                    for v in val.iter().filter(|v| v.len() % 2 != 0 || !is_lower_hex(v)) {
-                        tag_query.push_bind(v.as_bytes());
-                    }
-                }
-                if has_plain_values && has_hex_values {
-                    query.push(") OR ");
-                }
-                if has_hex_values {
-                    query.push("value_hex in (");
-                    // plain value match first
-                    let mut tag_query = query.separated(", ");
-                    for v in val.iter().filter(|v| v.len() % 2 == 0 && is_lower_hex(v)) {
-                        tag_query.push_bind(hex::decode(v).ok());
-                    }
-                }
-
-                query.push(")))");
-                push_or = true;
-            }
-            query.push(")");
-        }
     }
 
     // Query for timestamp
@@ -907,6 +925,7 @@ impl FromRow<'_, PgRow> for VerificationRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subscription::TagOperand;
     use std::collections::{HashMap, HashSet};
 
     #[test]
@@ -922,15 +941,15 @@ mod tests {
             limit: None,
             tags: Some(HashMap::from([(
                 'p',
-                HashSet::from([
+                TagOperand::Or(HashSet::from([
                     "63fe6318dc58583cfe16810f86dd09e18bfd76aabc24a0081ce2856f330504ed".to_owned(),
-                ]),
+                ])),
             )])),
             force_no_match: false,
         };
 
         let q = query_from_filter(&filter).unwrap();
-        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e WHERE (e.pub_key in ($1) OR e.delegated_by in ($2)) AND e.kind in ($3) AND e.id IN (SELECT ee.id FROM \"event\" ee LEFT JOIN tag t on ee.id = t.event_id WHERE ee.hidden != 1::bit(1) and (t.\"name\" = $4 AND (value_hex in ($5)))) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
+        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e JOIN tag t1 on e.id = t1.event_id AND t1.\"name\" = $1 AND (t1.\"value_hex\" in ($2)) WHERE (e.pub_key in ($3) OR e.delegated_by in ($4)) AND e.kind in ($5) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
     }
 
     #[test]
@@ -944,12 +963,15 @@ mod tests {
                 "84de35e2584d2b144aae823c9ed0b0f3deda09648530b93d1a2a146d1dea9864".to_owned(),
             ]),
             limit: None,
-            tags: Some(HashMap::from([('d', HashSet::from(["test".to_owned()]))])),
+            tags: Some(HashMap::from([(
+                'd',
+                TagOperand::Or(HashSet::from(["test".to_owned()])),
+            )])),
             force_no_match: false,
         };
 
         let q = query_from_filter(&filter).unwrap();
-        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e WHERE (e.pub_key in ($1) OR e.delegated_by in ($2)) AND e.kind in ($3) AND e.id IN (SELECT ee.id FROM \"event\" ee LEFT JOIN tag t on ee.id = t.event_id WHERE ee.hidden != 1::bit(1) and (t.\"name\" = $4 AND (value in ($5)))) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
+        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e JOIN tag t1 on e.id = t1.event_id AND t1.\"name\" = $1 AND (t1.\"value\" in ($2)) WHERE (e.pub_key in ($3) OR e.delegated_by in ($4)) AND e.kind in ($5) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
     }
 
     #[test]
@@ -965,16 +987,16 @@ mod tests {
             limit: None,
             tags: Some(HashMap::from([(
                 'd',
-                HashSet::from([
+                TagOperand::And(HashSet::from([
                     "test".to_owned(),
                     "63fe6318dc58583cfe16810f86dd09e18bfd76aabc24a0081ce2856f330504ed".to_owned(),
-                ]),
+                ])),
             )])),
             force_no_match: false,
         };
 
         let q = query_from_filter(&filter).unwrap();
-        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e WHERE (e.pub_key in ($1) OR e.delegated_by in ($2)) AND e.kind in ($3) AND e.id IN (SELECT ee.id FROM \"event\" ee LEFT JOIN tag t on ee.id = t.event_id WHERE ee.hidden != 1::bit(1) and (t.\"name\" = $4 AND (value in ($5) OR value_hex in ($6)))) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
+        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e JOIN \"tag\" t1 on e.id = t1.event_id AND t1.\"name\" = $1 AND t1.\"value_hex\" = $2 JOIN \"tag\" t2 on e.id = t2.event_id AND t2.\"name\" = $3 AND t2.\"value\" = $4 WHERE (e.pub_key in ($5) OR e.delegated_by in ($6)) AND e.kind in ($7) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
     }
 
     #[test]
@@ -986,14 +1008,42 @@ mod tests {
             until: None,
             authors: None,
             limit: None,
-            tags: Some(HashMap::from([
-                ('d', HashSet::from(["follow".to_owned()])),
-                ('t', HashSet::from(["siamstr".to_owned()])),
-            ])),
+            tags: Some(HashMap::from([(
+                'd',
+                TagOperand::Or(HashSet::from([
+                    "test".to_owned(),
+                    "63fe6318dc58583cfe16810f86dd09e18bfd76aabc24a0081ce2856f330504ed".to_owned(),
+                ])),
+            )])),
+            force_no_match: false,
+        };
+
+        let q = query_from_filter(&filter).unwrap();
+        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e JOIN tag t1 on e.id = t1.event_id AND t1.\"name\" = $1 AND (t1.\"value\" in ($2) OR t1.\"value_hex\" in ($3)) WHERE e.kind in ($4) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
+    }
+
+    #[test]
+    fn test_query_gen_tag_value_hex_and() {
+        let filter = ReqFilter {
+            ids: None,
+            kinds: Some(vec![1000]),
+            since: None,
+            until: None,
+            authors: Some(vec![
+                "84de35e2584d2b144aae823c9ed0b0f3deda09648530b93d1a2a146d1dea9864".to_owned(),
+            ]),
+            limit: None,
+            tags: Some(HashMap::from([(
+                'p',
+                TagOperand::And(HashSet::from([
+                    "63fe6318dc58583cfe16810f86dd09e18bfd76aabc24a0081ce2856f330504ed".to_owned(),
+                    "84de35e2584d2b144aae823c9ed0b0f3deda09648530b93d1a2a146d1dea9864".to_owned(),
+                ])),
+            )])),
             force_no_match: false,
         };
         let q = query_from_filter(&filter).unwrap();
-        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e WHERE e.kind in ($1) AND e.id IN (SELECT ee.id FROM \"event\" ee LEFT JOIN tag t on ee.id = t.event_id WHERE ee.hidden != 1::bit(1) and (t.\"name\" = $2 AND (value in ($3))) OR (t.\"name\" = $4 AND (value in ($5)))) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
+        assert_eq!(q.sql(), "SELECT e.\"content\", e.created_at FROM \"event\" e JOIN \"tag\" t1 on e.id = t1.event_id AND t1.\"name\" = $1 AND t1.\"value_hex\" = $2 JOIN \"tag\" t2 on e.id = t2.event_id AND t2.\"name\" = $3 AND t2.\"value_hex\" = $4 WHERE (e.pub_key in ($5) OR e.delegated_by in ($6)) AND e.kind in ($7) AND e.hidden != 1::bit(1) AND (e.expires_at IS NULL OR e.expires_at > now()) ORDER BY e.created_at ASC LIMIT 1000")
     }
 
     #[test]
@@ -1005,7 +1055,7 @@ mod tests {
             until: None,
             authors: None,
             limit: None,
-            tags: Some(HashMap::from([('a', HashSet::new())])),
+            tags: Some(HashMap::from([('a', TagOperand::And(HashSet::new()))])),
             force_no_match: false,
         };
         assert!(query_from_filter(&filter).is_none());
