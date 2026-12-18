@@ -178,18 +178,73 @@ async fn start_local_catchup(
     Ok((relay, directory))
 }
 
+struct CatchupProcess {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl Drop for CatchupProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn catchup_command(directory: &tempfile::TempDir, config: &str) -> Result<std::process::Command> {
+    let config_path = directory.path().join("catchup.toml");
+    std::fs::write(&config_path, config)?;
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nostr-rs-relay"));
+    command
+        .arg("--config")
+        .arg(config_path)
+        .arg("--db")
+        .arg(directory.path())
+        .arg("--catchup-only");
+    Ok(command)
+}
+
+async fn start_catchup_process(directory: &tempfile::TempDir) -> Result<CatchupProcess> {
+    use hyper::StatusCode;
+
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = socket.local_addr()?;
+    drop(socket);
+    let mut service = CatchupProcess {
+        child: catchup_command(directory, "")?
+            .arg(address.to_string())
+            .spawn()?,
+        port: address.port(),
+    };
+    let client = hyper::Client::new();
+    let uri: hyper::Uri = format!("http://{address}/v1/catchup").parse()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = service.child.try_wait()? {
+                anyhow::bail!("catch-up process exited before binding: {status}");
+            }
+            if let Ok(response) = client.get(uri.clone()).await {
+                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(service)
+}
+
 #[tokio::test]
 async fn catchup_streams_request_order_and_inclusive_timestamp_from_v18() -> Result<()> {
     use ciborium::Value;
     use nostr_rs_relay::{config::Settings, utils::unix_time};
     use serde_json::json;
 
-    let mut settings = Settings::default();
-    settings.catchup.enabled = true;
-    let (relay, directory) = start_local_catchup(settings).await?;
+    let (relay, directory) = start_local_catchup(Settings::default()).await?;
+    let sidecar = start_catchup_process(&directory).await?;
     let client = hyper::Client::new();
-    let port = relay.port;
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await?;
+    let port = sidecar.port;
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", relay.port)).await?;
     let a = [1; 32];
     let b = [65; 32];
     let now = unix_time();
@@ -271,12 +326,11 @@ async fn catchup_reports_truncation_only_after_an_extra_match() -> Result<()> {
     use nostr_rs_relay::{config::Settings, utils::unix_time};
     use serde_json::json;
 
-    let mut settings = Settings::default();
-    settings.catchup.enabled = true;
-    let (relay, _directory) = start_local_catchup(settings).await?;
+    let (relay, directory) = start_local_catchup(Settings::default()).await?;
+    let sidecar = start_catchup_process(&directory).await?;
     let client = hyper::Client::new();
-    let port = relay.port;
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await?;
+    let port = sidecar.port;
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", relay.port)).await?;
     let recipient = [1; 32];
     let extra = [65; 32];
     let now = unix_time();
@@ -320,13 +374,13 @@ async fn catchup_reserves_end_record_within_response_byte_limit() -> Result<()> 
     const LIMIT: usize = 4 * 1024 * 1024;
     const EVENT_COUNT: usize = 5;
     let mut settings = Settings::default();
-    settings.catchup.enabled = true;
     settings.limits.max_event_bytes = Some(1024 * 1024);
     settings.limits.max_ws_message_bytes = Some(1024 * 1024);
     settings.limits.max_ws_frame_bytes = Some(1024 * 1024);
-    let (relay, _directory) = start_local_catchup(settings).await?;
-    let port = relay.port;
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}")).await?;
+    let (relay, directory) = start_local_catchup(settings).await?;
+    let sidecar = start_catchup_process(&directory).await?;
+    let port = sidecar.port;
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", relay.port)).await?;
     let address = [1; 32];
     let now = unix_time();
     let empty = signed_gift_wrap_with_content(&address, now, String::new());
@@ -360,9 +414,8 @@ async fn catchup_rejects_invalid_addresses_and_protected_reads() -> Result<()> {
     use ciborium::Value;
     use nostr_rs_relay::config::Settings;
 
-    let mut enabled = Settings::default();
-    enabled.catchup.enabled = true;
-    let (relay, _directory) = start_local_catchup(enabled.clone()).await?;
+    let (relay, directory) = start_local_catchup(Settings::default()).await?;
+    let sidecar = start_catchup_process(&directory).await?;
     let invalid = [
         Value::Array(vec![Value::Integer(0.into()); 32]),
         Value::Bytes(vec![0; 31]),
@@ -371,31 +424,46 @@ async fn catchup_rejects_invalid_addresses_and_protected_reads() -> Result<()> {
     ];
     let client = hyper::Client::new();
     for p32 in invalid {
-        let result = client.request(catchup_request(relay.port, p32, 0)?).await?;
+        let result = client
+            .request(catchup_request(sidecar.port, p32, 0)?)
+            .await?;
         assert_eq!(result.status(), hyper::StatusCode::BAD_REQUEST);
     }
+    let writer_request = catchup_request(relay.port, Value::Bytes(vec![0; 32]), 1)?;
+    assert_eq!(
+        client.request(writer_request).await?.status(),
+        hyper::StatusCode::NOT_FOUND
+    );
+
+    for config in [
+        "[authorization]\nnip42_dms = true",
+        "[limits]\nauth_required = true",
+        "[limits]\npayment_required = true",
+        r#"[pay_to_relay]
+enabled = true
+api_secret = "fixture"
+node_url = "http://127.0.0.1"
+terms_message = "fixture"
+direct_message = false
+"#,
+    ] {
+        let output = catchup_command(&directory, config)?
+            .arg("127.0.0.1:0")
+            .output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("unrestricted relay read policy"),
+            "{config}: {stderr}"
+        );
+    }
+    let empty_directory = tempfile::tempdir()?;
+    let missing = catchup_command(&empty_directory, "")?
+        .arg("127.0.0.1:0")
+        .output()?;
+    assert!(!missing.status.success());
+    assert!(!empty_directory.path().join("nostr.db").exists());
     relay.shutdown_tx.send(())?;
     relay.handle.join().expect("relay thread");
-
-    let mut nip42 = enabled.clone();
-    nip42.authorization.nip42_dms = true;
-    let mut payment = enabled.clone();
-    payment.limits.payment_required = Some(true);
-    let mut single_reader = enabled.clone();
-    single_reader.database.min_conn = 1;
-    single_reader.database.max_conn = 1;
-    enabled.catchup.enabled = false;
-    for (settings, status) in [
-        (nip42, hyper::StatusCode::FORBIDDEN),
-        (payment, hyper::StatusCode::FORBIDDEN),
-        (single_reader, hyper::StatusCode::NOT_FOUND),
-        (enabled, hyper::StatusCode::NOT_FOUND),
-    ] {
-        let (relay, _directory) = start_local_catchup(settings).await?;
-        let request = catchup_request(relay.port, Value::Bytes(vec![0; 32]), 0)?;
-        assert_eq!(client.request(request).await?.status(), status);
-        relay.shutdown_tx.send(())?;
-        relay.handle.join().expect("relay thread");
-    }
     Ok(())
 }

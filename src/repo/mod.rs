@@ -28,20 +28,6 @@ pub trait NostrRepo: Send + Sync {
     /// Persist event to database
     async fn write_event(&self, e: &Event) -> Result<u64>;
 
-    /// Stream one ordered catch-up address group. A null item marks an oversized event.
-    async fn query_catchup_group(
-        &self,
-        _addresses: Vec<String>,
-        _since: u64,
-        _limit: usize,
-        _deadline: std::time::Instant,
-        _events: tokio::sync::mpsc::Sender<Option<String>>,
-    ) -> Result<()> {
-        Err(crate::error::Error::CustomError(
-            "catch-up requires SQLite".into(),
-        ))
-    }
-
     /// Perform a database query using a subscription.
     ///
     /// The [`Subscription`] is converted into a SQL query.  Each result

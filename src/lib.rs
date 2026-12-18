@@ -1,4 +1,4 @@
-mod catchup;
+pub mod catchup;
 pub mod cli;
 pub mod close;
 pub mod config;

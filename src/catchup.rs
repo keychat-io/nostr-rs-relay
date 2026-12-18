@@ -1,17 +1,23 @@
 //! Local SQLite catch-up over bounded NDJSON responses.
 
 use crate::config::Settings;
-use crate::repo::{NostrRepo, CATCHUP_EVENT_LIMIT, CATCHUP_GROUP_SIZE};
+use crate::error::{Error, Result};
+use crate::repo::sqlite::catchup::{open_readers, read_group};
+use crate::repo::sqlite::SqlitePool;
+use crate::repo::{CATCHUP_EVENT_LIMIT, CATCHUP_GROUP_SIZE};
 use ciborium::value::Value;
 use hyper::body::HttpBody;
-use hyper::{header, Body, Method, Request, Response, StatusCode};
+use hyper::server::conn::AddrStream;
+use hyper::service::{make_service_fn, service_fn};
+use hyper::{header, Body, Method, Request, Response, Server, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::future::poll_fn;
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::timeout;
@@ -22,8 +28,62 @@ const MAX_ADDRESSES: usize = 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
-static READS: Semaphore = Semaphore::const_new(4);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_READERS: usize = 4;
+static READS: Semaphore = Semaphore::const_new(MAX_READERS);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Serve catch-up separately from the WebSocket relay using its existing database.
+pub fn run(settings: &Settings, bind: SocketAddr) -> Result<()> {
+    if !bind.ip().is_loopback() {
+        return Err(Error::CustomError(
+            "catch-up requires a loopback bind address".into(),
+        ));
+    }
+    if settings.database.engine != "sqlite" || settings.database.in_memory {
+        return Err(Error::CustomError(
+            "catch-up requires an on-disk SQLite relay database".into(),
+        ));
+    }
+    // This endpoint has no NIP-42 or payment credential flow.
+    if settings.authorization.nip42_dms
+        || settings.limits.auth_required == Some(true)
+        || settings.limits.payment_required == Some(true)
+        || settings.pay_to_relay.enabled
+    {
+        return Err(Error::CustomError(
+            "catch-up requires an unrestricted relay read policy".into(),
+        ));
+    }
+
+    let readers = open_readers(
+        Path::new(&settings.database.data_directory),
+        MAX_READERS as u32,
+    )?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_READERS)
+        .build()?
+        .block_on(async move {
+            let services = make_service_fn(move |connection: &AddrStream| {
+                let peer = connection.remote_addr();
+                let readers = readers.clone();
+                async move {
+                    Ok::<_, Infallible>(service_fn(move |request| {
+                        let readers = readers.clone();
+                        async move { Ok::<_, Infallible>(handle(request, readers, peer).await) }
+                    }))
+                }
+            });
+            let server = Server::try_bind(&bind)?
+                .http1_only(true)
+                .http1_header_read_timeout(REQUEST_TIMEOUT)
+                .serve(services);
+            tracing::info!(address = %server.local_addr(), "HTTP catch-up listening");
+            server.await?;
+            Ok(())
+        })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,25 +118,9 @@ enum Record {
     End { truncated: bool },
 }
 
-pub(crate) async fn handle(
-    request: Request<Body>,
-    repo: Arc<dyn NostrRepo>,
-    settings: &Settings,
-    remote_addr: SocketAddr,
-) -> Response<Body> {
+async fn handle(request: Request<Body>, readers: SqlitePool, peer: SocketAddr) -> Response<Body> {
     let started = Instant::now();
-    if !settings.catchup.enabled
-        || settings.database.engine != "sqlite"
-        || settings.database.max_conn < 2
-        || !remote_addr.ip().is_loopback()
-        || !format!(
-            "{}:{}",
-            settings.network.address.trim(),
-            settings.network.port
-        )
-        .parse::<SocketAddr>()
-        .is_ok_and(|address| address.ip().is_loopback())
-    {
+    if !peer.ip().is_loopback() || request.uri().path() != "/v1/catchup" {
         return failure(StatusCode::NOT_FOUND);
     }
     if request.method() != Method::POST {
@@ -85,14 +129,6 @@ pub(crate) async fn handle(
             .headers_mut()
             .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
         return response;
-    }
-    // This local HTTP endpoint has no NIP-42 or payment credential flow.
-    if settings.authorization.nip42_dms
-        || settings.limits.auth_required == Some(true)
-        || settings.limits.payment_required == Some(true)
-        || settings.pay_to_relay.enabled
-    {
-        return failure(StatusCode::FORBIDDEN);
     }
     if request
         .headers()
@@ -151,7 +187,7 @@ pub(crate) async fn handle(
             if !matches!(
                 timeout(
                     STREAM_TIMEOUT,
-                    stream_events(repo, &addresses, since, started, &mut sender)
+                    stream_events(readers, &addresses, since, started, &mut sender)
                 )
                 .await,
                 Ok(Ok(()))
@@ -190,7 +226,7 @@ async fn read_request(mut body: Body) -> Result<CatchupRequest, StatusCode> {
 }
 
 async fn stream_events(
-    repo: Arc<dyn NostrRepo>,
+    readers: SqlitePool,
     addresses: &[String],
     since: u64,
     started: Instant,
@@ -205,18 +241,42 @@ async fn stream_events(
         poll_fn(|context| sender.poll_ready(context))
             .await
             .map_err(|_| ())?;
-        let (events, mut rows) = mpsc::channel(2);
-        let repo = repo.clone();
+        // Buffer only this group's capped results so network backpressure never
+        // keeps a SQLite read transaction open and delays the writer's checkpoint.
+        let row_limit = remaining + 1;
+        let (events, mut rows) = mpsc::channel(row_limit);
+        let readers = readers.clone();
         let group = group.to_vec();
         // Read one extra row so an exact fit can still finish untruncated.
         let span = tracing::debug_span!("address_group", index);
-        let read = tokio::spawn(
-            async move {
-                repo.query_catchup_group(group, since, remaining + 1, deadline, events)
-                    .await
-            }
-            .instrument(span),
-        );
+        let query_byte_limit = bytes_left;
+        let read = tokio::task::spawn_blocking(move || -> Result<()> {
+            span.in_scope(|| {
+                let queued = Instant::now();
+                if events.is_closed() {
+                    return Ok(());
+                }
+                if queued >= deadline {
+                    return Err(Error::CustomError("catch-up query deadline elapsed".into()));
+                }
+                let query_deadline = deadline.min(queued + QUERY_TIMEOUT);
+                let mut conn = readers.get_timeout(query_deadline - queued)?;
+                tracing::debug!(
+                    stage = "sqlite_reader",
+                    reader_ready_us = queued.elapsed().as_micros() as u64,
+                    "catch-up reader ready"
+                );
+                read_group(
+                    &mut conn,
+                    &group,
+                    since,
+                    row_limit,
+                    query_byte_limit,
+                    query_deadline,
+                    &events,
+                )
+            })
+        });
         while let Some(row) = rows.recv().await {
             if let Some(raw) = row.filter(|_| remaining > 0) {
                 let event = serde_json::from_str(&raw).map_err(|_| ())?;

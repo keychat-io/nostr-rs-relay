@@ -1,6 +1,7 @@
 //! Server process
 use clap::Parser;
 use console_subscriber::ConsoleLayer;
+use nostr_rs_relay::catchup;
 use nostr_rs_relay::cli::CLIArgs;
 use nostr_rs_relay::config;
 use nostr_rs_relay::server::start_server;
@@ -48,19 +49,29 @@ fn main() {
         }
     }
 
-    let mut _log_guard: Option<WorkerGuard> = None;
-
     // configure settings from the config file (defaults to config.toml)
     // replace default settings with those read from the config file
     let mut settings = config::Settings::new(&config_file_arg).unwrap_or_else(|e| {
         eprintln!("Error reading config file ({:?})", e);
         process::exit(1);
     });
+    if let Some(db_dir) = args.db {
+        settings.database.data_directory = db_dir;
+    }
+    if let Some(bind) = args.catchup_only {
+        tracing_subscriber::fmt::try_init().unwrap();
+        if let Err(error) = catchup::run(&settings, bind) {
+            eprintln!("Cannot serve HTTP catch-up: {error}");
+            process::exit(1);
+        }
+        return;
+    }
 
     // dedup by cashu mint url
     settings.pay_to_relay_by_cashu.mints.dedup();
 
     // setup tracing
+    let mut _log_guard: Option<WorkerGuard> = None;
     if settings.diagnostics.tracing {
         // enable tracing with tokio-console
         ConsoleLayer::builder().with_default_env().init();
@@ -90,13 +101,6 @@ fn main() {
     }
     info!("Starting up from main");
 
-    // get database directory from args
-    let db_dir_arg = args.db;
-
-    // update with database location from args, if provided
-    if let Some(db_dir) = db_dir_arg {
-        settings.database.data_directory = db_dir;
-    }
     // we should have a 'control plane' channel to monitor and bump
     // the server.  this will let us do stuff like clear the database,
     // shutdown, etc.; for now all this does is initiate shutdown if

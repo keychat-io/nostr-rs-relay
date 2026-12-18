@@ -82,9 +82,6 @@ async fn handle_web_request(
         request.uri().path(),
         request.headers().contains_key(header::UPGRADE),
     ) {
-        ("/v1/catchup", _) => {
-            Ok(crate::catchup::handle(request, repo, &settings, remote_addr).await)
-        }
         // Request for / as websocket
         ("/", true) => {
             trace!("websocket with upgrade request");

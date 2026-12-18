@@ -79,8 +79,8 @@ pub struct Limits {
     pub event_kind_allowlist: Option<Vec<u64>>,
     pub limit_scrapers: bool,
     pub max_subscriptions: Option<usize>, // Maximum number of subscriptions that may be active on a single websocket connection to this relay
-    pub max_subid_length: Option<usize>, // Maximum length of subscription id as a string
-    pub max_limit: Option<usize>, // Clamps each filter's limit value to this number
+    pub max_subid_length: Option<usize>,  // Maximum length of subscription id as a string
+    pub max_limit: Option<usize>,         // Clamps each filter's limit value to this number
     pub max_event_tags: Option<usize>, // Maximum number of elements in the tags list of any event
     pub max_content_length: Option<usize>, // Maximum number of characters in the content field of any event
     pub min_pow_difficulty: Option<usize>, // Minimum PoW difficulty required for new events (NIP-13)
@@ -246,8 +246,6 @@ pub struct Logging {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct Settings {
-    #[serde(default)]
-    pub catchup: Catchup,
     pub info: Info,
     pub diagnostics: Diagnostics,
     pub database: Database,
@@ -262,12 +260,6 @@ pub struct Settings {
     pub retention: Retention,
     pub options: Options,
     pub logging: Logging,
-}
-
-/// Enables the isolated SQLite catch-up experiment on loopback.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct Catchup {
-    pub enabled: bool,
 }
 
 impl Settings {
@@ -396,7 +388,6 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            catchup: Catchup::default(),
             info: Info {
                 relay_url: None,
                 name: Some("Unnamed nostr-rs-relay".to_owned()),
